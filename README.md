@@ -22,9 +22,9 @@ Una fila es **un trámite de transferencia con los datos del vehículo y de su p
 ## Arquitectura
 
 ```
-Landing (Volume)  ->  Bronze (Delta)  ->  Silver (Delta)  ->  Gold (pendiente)
-CSV crudos            todo texto           tipado, limpio,      métricas / modelo
-                      + auditoría          con flags de calidad  analítico
+Landing (Volume)  →  Bronze (Delta)  →  Silver (Delta)  →  Gold (Delta)
+CSV crudos            todo texto           tipado, limpio,      modelo dimensional
+                      + auditoría          con flags de calidad  star schema (Kimball)
 ```
 
 Plataforma: Databricks Free Edition, Unity Catalog, catálogo `bootcamp`.
@@ -34,7 +34,36 @@ Plataforma: Databricks Free Edition, Unity Catalog, catálogo `bootcamp`.
 | Landing | `/Volumes/bootcamp/landing/proyecto/` | CSV originales, sin tocar |
 | Bronze | `bootcamp.bronze.transferencias_autos_bronze` | Las 25 columnas como texto, sin filtros, más `_rescued_data`, `_archivo_origen` y `_ingesta_ts` |
 | Silver | `bootcamp.silver.transferencias_autos` | Tipado, normalizado, con columnas derivadas y `dq_problemas` |
-| Silver (vista temporal) | `transf_silver_prep` | Transformación completa; se crea en el ETL y el `MERGE` inserta desde acá (solo existe durante la sesión) |
+| Gold | `bootcamp.gold.*` | Modelo dimensional estrella: 1 tabla de hechos, 7 dimensiones, 1 OBT (vista) |
+
+### Modelo dimensional (Gold)
+
+Esquema estrella diseñado con metodología Kimball. Las claves primarias son surrogate keys generadas con `IDENTITY`.
+
+**Tabla de hechos:**
+- `fact_transferencias` — una fila por trámite de transferencia válido (`fila_valida = true` en Silver). Contiene las foreign keys a todas las dimensiones y las medidas del trámite.
+
+**Dimensiones:**
+- `dim_fecha` — dimensión de fecha con atributos de año, mes, trimestre, día de la semana, etc. Se usa como role-playing dimension para `fecha_tramite` y `fecha_inscripcion_inicial`.
+- `dim_vehiculo` — marca, modelo, tipo de vehículo, categoría, origen y año de modelo.
+- `dim_titular` — tipo de persona, género, país de nacimiento y edad.
+- `dim_registro_seccional` — registro donde se realizó el trámite. **Implementa SCD Tipo 2** con `fecha_desde`, `fecha_hasta` y `es_vigente` para rastrear cambios de descripción a lo largo del tiempo.
+- `dim_tramite` — tipo de solicitud y tipo de trámite.
+- `dim_comerciante` — junk dimension con `rol_comerciante` (agencia comprando, vendiendo o sin intermediario).
+- `dim_ubicacion` — provincia del registro seccional.
+
+**Vista analítica:**
+- `obt_transferencias` — One Big Table (vista) que une la fact con todas las dimensiones. Se actualiza automáticamente al crecer cualquier tabla base.
+
+### Optimización
+
+Se aplicó **Liquid Clustering** (`CLUSTER BY`) a la tabla de hechos sobre `fecha_tramite_id` y `registro_id`.
+
+Se incluyó un notebook de benchmark comparativo:
+- Se multiplicaron los datos ×100 (~130M filas) para simular volumen de producción.
+- Se comparó el rendimiento de consultas sobre la OBT con y sin Liquid Clustering.
+- Resultado: **~12% de mejora** en queries selectivos por fecha, con solo 4 archivos Parquet. En producción, con miles de archivos, la mejora escala significativamente por data skipping.
+- Ventaja sobre ZORDER: las columnas de clustering se pueden cambiar en cualquier momento con `ALTER TABLE ... CLUSTER BY` sin recrear la tabla.
 
 ## Notebooks
 
@@ -42,10 +71,13 @@ DDL (crear objetos) y ETL (cargar datos) están separados para poder encadenarlo
 
 | Orden | Notebook | Qué hace |
 |---|---|---|
-| 0 | `0_ddl_bronze_transferencias_autos` | Crea el esquema y la tabla Bronze |
-| 1 | `0_etl_bronze_transferencias_autos` | Valida que el encabezado de cada CSV coincida con la tabla e inserta solo los archivos nuevos |
-| 2 | `1_ddl_silver_transferencias_autos` | Crea el esquema y la tabla Silver. **Hace `DROP TABLE`**: borra la tabla y la deja vacía |
-| 3 | `2_etl_silver_transferencias_autos` | Crea la vista temporal, `MERGE` a la tabla Silver, validaciones y las investigaciones del EDA de Silver. Requiere haber corrido antes el DDL |
+| 0 | `0_bronze/0_ddl_bronze_transferencias_autos` | Crea el esquema y la tabla Bronze |
+| 1 | `0_bronze/0_etl_bronze_transferencias_autos` | Valida que el encabezado de cada CSV coincida con la tabla e inserta solo los archivos nuevos |
+| 2 | `1_silver/1_ddl_silver_transferencias_autos` | Crea el esquema y la tabla Silver. **Hace `DROP TABLE`**: borra la tabla y la deja vacía |
+| 3 | `1_silver/1_etl_silver_transferencias_autos` | Crea la vista temporal, `MERGE` a la tabla Silver, validaciones y las investigaciones del EDA de Silver. Requiere haber corrido antes el DDL |
+| 4 | `2_gold/2_ddl_gold_transferencias_autos` | Crea el esquema Gold y las 7 tablas de dimensiones + la tabla de hechos |
+| 5 | `2_gold/2_etl_gold_transferencias_autos` | Staging → dimensiones (SCD1 y SCD2) → fact → OBT → validaciones → consultas analíticas |
+| 6 | `2_gold/3_optimizacion_benchmark_gold` | Benchmark de Liquid Clustering: tablas ×100, comparación de rendimiento, aplicación a la fact real |
 | - | `EDA_bronze_Transferencias_Autos_2026` | EDA completo sobre Bronze; origen de las decisiones |
 
 Los nombres y las rutas pueden diferir de los de este repo; ajustar la tabla a la estructura real.
@@ -72,12 +104,23 @@ Los nombres y las rutas pueden diferir de los de este repo; ajustar la tabla a l
 - **`categoria_vehiculo`:** AUTO, PICK-UP, UTILITARIO, PASAJEROS, CASA RODANTE, CAMION, REMOLQUE, ESPECIAL y OTRO (NULL si `SIN ESPECIFICACION`). Son reglas por palabra clave, evaluadas en orden. Las descripciones que no describen un vehículo (solo números, `BLANK`, una marca escrita en el tipo) van a OTRO y se marcan con `tipo_vehiculo_invalido`.
 - **Valores del diccionario:** `titular_tipo_persona` puede ser `No identificada` y `titular_genero` `No identificado`. `Protocolo 21` es un origen con arancel nacional pero inscripto con certificado de importación.
 
+**Gold**
+- **Modelo estrella (Kimball)** con surrogate keys (`IDENTITY`). Las claves de negocio originales se mantienen en cada dimensión para trazabilidad.
+- **Solo filas válidas:** la tabla de hechos filtra `fila_valida = true` de Silver.
+- **Dimensiones SCD Tipo 1** (INSERT con NOT EXISTS): se cargan una vez y no se actualizan. Si cambia un dato, se recarga la tabla.
+- **`dim_registro_seccional` con SCD Tipo 2:** rastrea cambios de descripción. El MERGE expira la versión anterior (`es_vigente = false`, `fecha_hasta`) e inserta la nueva versión vigente.
+- **`dim_fecha` como role-playing dimension:** la misma tabla sirve para `fecha_tramite` y `fecha_inscripcion_inicial`.
+- **`dim_comerciante` como junk dimension:** agrupa los 3 valores posibles de `rol_comerciante` sin ensuciar la fact.
+- **OBT como vista:** no duplica datos, se actualiza automáticamente al crecer las tablas base.
+- **Liquid Clustering** sobre la fact: `CLUSTER BY (fecha_tramite_id, registro_id)`. Benchmark incluido con resultados documentados.
+
 ## Cómo ejecutar
 
 1. Subir los CSV a `/Volumes/bootcamp/landing/proyecto/`.
-2. Ejecutar en orden los notebooks DDL y ETL de Bronze y luego los de Silver.
-3. Para agregar meses nuevos: subir el CSV al Volume y volver a correr el ETL de Bronze y el de Silver.
-4. Correr el notebook de validación para revisar los conteos y los flags.
+2. Ejecutar en orden los notebooks DDL y ETL de Bronze, luego los de Silver.
+3. Ejecutar el DDL de Gold y luego el ETL de Gold.
+4. (Opcional) Correr el notebook de optimización/benchmark.
+5. Para agregar meses nuevos: subir el CSV al Volume y volver a correr los ETL de Bronze, Silver y Gold en ese orden.
 
 ## Estado y pendientes
 
@@ -85,13 +128,15 @@ Los nombres y las rutas pueden diferir de los de este repo; ajustar la tabla a l
 - [x] Bronze: DDL y ETL idempotente
 - [x] Silver: DDL, vista, ETL con `MERGE` y validaciones
 - [x] Confirmar con el diccionario oficial qué es una fila (primer titular)
-- [ ] Validar la nueva normalización del tipo y `categoria_vehiculo` después de recrear y cargar Silver, y revisar lo que queda en OTRO
+- [x] Gold: modelo dimensional estrella (7 dimensiones + fact + OBT)
+- [x] Gold: SCD Tipo 2 en `dim_registro_seccional`
+- [x] Gold: validaciones del modelo (claves, conteos, SCD2)
+- [x] Gold: consultas analíticas (top marcas, estacionalidad, edad, comerciantes, provincias)
+- [x] Gold: Liquid Clustering + benchmark comparativo
 - [ ] Normalizar marcas con errores de tipeo (`VW`, `VOLKWAGEN`, `M. BENZ`, etc.); primero falta el inventario completo de marcas
-- [x] Interpretar `F17`: Solicitud Tipo 17 (transferencia a nombre de un comerciante habitualista o consignación)
 - [ ] Interpretar `C/PEDIDO` en `tramite_tipo` (no está definido en el diccionario)
 - [ ] Revisar las 315 filas de personas físicas sin ID de país de nacimiento
 - [ ] Tests con filas inventadas con valores extremos
-- [ ] Capa Gold (métricas por mes, provincia, marca y modelo)
 - [ ] Orquestar todo como un job de Databricks
 
 ## Limitaciones conocidas
@@ -109,6 +154,10 @@ Los nombres y las rutas pueden diferir de los de este repo; ajustar la tabla a l
 - **Solicitud Tipo 08:** formulario de transferencia común. Con ese trámite, el arancel está exento si el vehículo se revende dentro de los 90 días hábiles.
 - **Solicitud Tipo 17 (F17):** formulario para transferencias a nombre de un comerciante habitualista (agencia) o consignación. Se paga un arancel diferencial, no rige el plazo de 90 días hábiles y no se emite título ni cédula.
 - **Comerciante habitualista:** persona o empresa inscripta en el Registro de Comerciantes Habitualistas de la DNRPA.
+- **Surrogate key:** clave primaria sintética generada con `IDENTITY` en cada dimensión. No depende de los datos de origen.
+- **SCD Tipo 2 (Slowly Changing Dimension):** técnica para mantener historial de cambios en una dimensión. La versión anterior se marca como no vigente y se inserta una nueva fila con los datos actualizados.
+- **OBT (One Big Table):** vista que une la tabla de hechos con todas sus dimensiones, lista para consultas analíticas sin necesidad de escribir JOINs cada vez.
+- **Liquid Clustering:** técnica de optimización de Delta Lake que organiza los datos en archivos Parquet agrupados por las columnas elegidas, permitiendo data skipping (saltar archivos irrelevantes en cada query).
 
 ## Documentación
 
